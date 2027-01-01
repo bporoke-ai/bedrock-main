@@ -1,5 +1,6 @@
-"""Offline checks for SLAVA REG and its strictly ordered existing accounts."""
+"""Offline checks for SLAVA REG and its party-of-five existing accounts."""
 import asyncio
+import json
 import os
 import pathlib
 import sys
@@ -23,6 +24,7 @@ class FakeProc:
     def __init__(self, nick, log, alive_polls=3):
         self.nick, self.log, self.left, self.exited = nick, log, alive_polls, False
         self.status_snapshot = None
+        self.state_snapshot = None
 
     def poll(self):
         if self.exited:
@@ -68,6 +70,7 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
         proc = FakeProc(nick, self.log, self.alive_polls)
         proc.complete_on_exit = self.complete_on_exit
         proc.status_snapshot = {"state": "authenticated", "in_world": True, "tutorial": "running"}
+        proc.state_snapshot = {"state": "authenticated", "in_world": True, "cbt2_autotext_ready": True}
         self.procs[nick] = proc
         return proc, rakbot.DATA / f"{nick}.status.json"
 
@@ -125,30 +128,45 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("secret", error)
             self.assertNotIn("s1", error)
 
-    async def test_list_is_deleted_and_launch_is_sequential(self):
+    async def test_list_is_deleted_and_launch_is_party_of_five(self):
         await self.run_flow(LIST)
         self.assertEqual(self.update.message.delete.await_count, 1)  # only the list message
         launches = [item for item in self.log if item[0] == "launch"]
         self.assertEqual([(n, m, p, t) for _, n, m, p, t in launches],
                          [("Ivan_Petrov", "existing", "first-pass", True),
                           ("Oleg_Smirnov", "existing", "second-pass", True)])
-        # Each exit is preceded by an explicit completed story status in FakeProc.
+        # Both accounts of one party launch together, before any story confirmation;
+        # each exit is preceded by an explicit completed story status in FakeProc.
         order = [item[:2] for item in self.log]
-        self.assertEqual(order, [("launch", "Ivan_Petrov"), ("exit", "Ivan_Petrov"),
-                                 ("launch", "Oleg_Smirnov"), ("exit", "Oleg_Smirnov")])
+        self.assertEqual(order, [("launch", "Ivan_Petrov"), ("launch", "Oleg_Smirnov"),
+                                 ("exit", "Ivan_Petrov"), ("exit", "Oleg_Smirnov")])
         self.assertEqual(self.ctx.bot_data["batch_total"], 2)
         self.assertNotIn("first-pass", self.all_sent_text())
         self.assertNotIn("second-pass", self.all_sent_text())
+        # The accounts that passed the storyline are written into the account JSON.
+        state = json.loads(main.slava_reg_json_path().read_text(encoding="utf-8"))
+        self.assertEqual(state["mode"], "slava_reg")
+        self.assertEqual(state["ip"], "80.66.82.19")
+        self.assertEqual(state["port"], 7030)
+        self.assertEqual(state["wave_size"], main.SLAVA_REG_WAVE_SIZE)
+        self.assertEqual([row["nick"] for row in state["accounts"]],
+                         ["Ivan_Petrov", "Oleg_Smirnov"])
+        self.assertTrue(all(row["completed"] for row in state["accounts"]))
 
-    async def test_exit_without_confirmed_story_stops_queue(self):
+    async def test_exit_without_confirmed_story_stops_party_and_queue(self):
         self.complete_on_exit = False
         await self.run_flow(LIST)
         launched = [item[1] for item in self.log if item[0] == "launch"]
-        self.assertEqual(launched, ["Ivan_Petrov"])
-        self.assertNotIn("Oleg_Smirnov", self.procs)
+        # The whole party of two launched simultaneously, then the queue stops.
+        self.assertEqual(launched, ["Ivan_Petrov", "Oleg_Smirnov"])
+        self.assertIn("Oleg_Smirnov", self.procs)
+        self.assertTrue(self.procs["Oleg_Smirnov"].exited)
         self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
+        state = json.loads(main.slava_reg_json_path().read_text(encoding="utf-8"))
+        self.assertEqual(len(state["accounts"]), 2)
+        self.assertFalse(any(row["completed"] for row in state["accounts"]))
 
-    async def test_stuck_account_stops_queue_without_starting_next(self):
+    async def test_stuck_account_stops_party_and_queue(self):
         async def stop(entry):
             entry["process"].left = 0  # the terminated client exits on the next check
 
@@ -157,11 +175,35 @@ class SlavaRegTests(unittest.IsolatedAsyncioTestCase):
         with (patch.object(main, "SLAVA_REG_ACCOUNT_TIMEOUT_SEC", 0),
               patch.object(main, "stop_process", new_callable=AsyncMock, side_effect=stop) as stop_mock):
             await self.run_flow(LIST)
-        self.assertEqual([c.args[0]["nick"] for c in stop_mock.await_args_list], ["Ivan_Petrov"])
+        # The stuck account is stopped first, then the rest of the party with it.
+        self.assertEqual([c.args[0]["nick"] for c in stop_mock.await_args_list],
+                         ["Ivan_Petrov", "Oleg_Smirnov"])
         launched = [item[1] for item in self.log if item[0] == "launch"]
-        self.assertEqual(launched, ["Ivan_Petrov"])
-        self.assertNotIn("Oleg_Smirnov", self.procs)
+        self.assertEqual(launched, ["Ivan_Petrov", "Oleg_Smirnov"])
         self.assertTrue(self.ctx.bot_data["batch_queue_settled"])
+
+    async def test_parties_of_five_enter_together_then_next_party(self):
+        nicks = [f"Party_{name}" for name in ("Alpha", "Bravo", "Charlie", "Delta", "Echo",
+                                             "Foxtrot", "Golf")]
+        list_text = "\n".join(f"{nick}: pass{i}" for i, nick in enumerate(nicks))
+        await self.run_flow(list_text)
+        launches = [item[1] for item in self.log if item[0] == "launch"]
+        self.assertEqual(launches, nicks)
+        # First party of five launches together, completes, then the remaining two.
+        order = [item[:2] for item in self.log]
+        first_party = nicks[:5]
+        second_party = nicks[5:]
+        first_launch_idx = order.index(("launch", first_party[0]))
+        second_launch_idx = order.index(("launch", second_party[0]))
+        first_exits = [order.index(("exit", nick)) for nick in first_party]
+        # Every member of the first party entered before any of it finished the story.
+        self.assertLess(max(order.index(("launch", nick)) for nick in first_party),
+                        min(first_exits))
+        # The second party enters only after the whole first party confirmed the story.
+        self.assertGreater(second_launch_idx, max(first_exits))
+        state = json.loads(main.slava_reg_json_path().read_text(encoding="utf-8"))
+        self.assertEqual([row["nick"] for row in state["accounts"]], nicks)
+        self.assertTrue(all(row["completed"] for row in state["accounts"]))
 
     async def test_invalid_list_never_launches_and_message_is_removed(self):
         with patch.object(rakbot, "launch", side_effect=self.fake_launch) as launch:

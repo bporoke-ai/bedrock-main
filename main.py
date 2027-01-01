@@ -1768,8 +1768,8 @@ async def begin_mode(update, context, mode, *, quest_mode=None):
         context.user_data.update(step="slava_reg_endpoint", mode=mode, accounts=[])
         await show_screen(update, "🔑 SLAVA REG\nВведите IP:порт сервера, где уже есть ваши аккаунты.\n"
                           "После входа бот определит спавн, подойдёт к Дяде Славе и начнёт сюжет. "
-                          "Аккаунты заходят по очереди в порядке списка: следующий начнёт только после "
-                          "подтверждения прохождения сюжета предыдущим.",
+                          "Аккаунты заходят партиями по 5 одновременно: пятёрка заходит на сервер разом, "
+                          "проходит сюжет, и заходит следующая пятёрка — так всё время до конца списка.",
                           reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "promo":
@@ -1972,8 +1972,9 @@ async def receive_slava_reg(update, context, value, raw):
         await show_screen(update, f"🔑 SLAVA REG · сервер {ip}:{port}\n"
                           f"Отправьте список аккаунтов одним сообщением, по одному в строке:\n"
                           f"Name_Surname: пароль\n"
-                          f"{limit_hint} Боты зайдут по очереди в порядке списка: следующий начнёт только "
-                          f"после подтверждения прохождения {finish} предыдущим.", reply_markup=back)
+                          f"{limit_hint} Боты зайдут партиями по 5 одновременно: вся пятёрка заходит на "
+                          f"сервер разом, проходит {finish}, и заходит следующая пятёрка — так всё время, "
+                          f"пока идёт список.", reply_markup=back)
         return
     # The list contains passwords: remove the message whatever the outcome.
     try:
@@ -2183,8 +2184,12 @@ async def launch_accounts(update, context):
     use_proxy = proxy_enabled() and not direct_only
     proxy_warn = ""
     if use_proxy and not proxy_pool() and data["count"] > proxy_cap():
-        proxy_warn = (f"\n⚠️ Пул прокси пуст: первые {proxy_cap()} аккаунтов пойдут со своего IP, "
-                      "остальные не запустятся. Нажми «🆓 Найти прокси» в настройках.")
+        if slava_reg:
+            proxy_warn = (f"\n⚠️ Пул прокси пуст: партии по {SLAVA_REG_WAVE_SIZE} зайдут одновременно "
+                          "прямо со своего IP. Нажми «🆓 Найти прокси», если нужно распределить вход по IP.")
+        else:
+            proxy_warn = (f"\n⚠️ Пул прокси пуст: первые {proxy_cap()} аккаунтов пойдут со своего IP, "
+                          "остальные не запустятся. Нажми «🆓 Найти прокси» в настройках.")
     entries = bots(context)
     if unlimited:
         await wait_batch_off(context.bot_data)
@@ -2219,7 +2224,8 @@ async def launch_accounts(update, context):
     elif slava_reg:
         names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
         message = (f"🔑 SLAVA REG · {ip}:{port}\nВ очереди {count} существующих аккаунтов\n"
-                   "Заходят по очереди в порядке списка после подтверждения прохождения сюжета каждым аккаунтом\n"
+                   f"Заходят партиями по {SLAVA_REG_WAVE_SIZE} одновременно: пятёрка заходит на сервер разом, "
+                   "проходит сюжет, и заходит следующая пятёрка — так всё время\n"
                    f"{names}")
     elif tutorial:
         names = "\n".join(f"{i}. {nick}" for i, (nick, _) in enumerate(accounts, 1))
@@ -2253,6 +2259,14 @@ async def launch_accounts(update, context):
         launch_options["sequential_finish"] = True
         if quest_mode:
             launch_options["quest_mode"] = quest_mode
+        if slava_reg:
+            # Дядя Слава Рек: parties of five enter the server simultaneously.
+            launch_options["wave_size"] = SLAVA_REG_WAVE_SIZE
+            # Account JSON: the whole list is written before the launch starts.
+            write_slava_reg_state(ip, port, SLAVA_REG_WAVE_SIZE, [
+                {"ip": ip, "port": port, "nick": nick, "password": password, "completed": False}
+                for nick, password in accounts
+            ])
     shared["launch_task"] = asyncio.create_task(
         run_batch(shared, accounts, ip, port, mode, progress, tutorial, **launch_options)
     )
@@ -2785,6 +2799,10 @@ async def run_cbt2_upgrade_test(shared, chat, ip: str, port: int, nick: str, pas
 
 CBT2_PARALLEL_AUTO_ENDPOINT = ("80.66.82.19", 7030)
 CBT2_PARALLEL_AUTO_STREAMS = 5
+# SLAVA REG (Дядя Слава Рек): accounts enter the server in parties of five,
+# all five simultaneously. The next party starts only after the whole party
+# confirmed the storyline, and the queue keeps going party by party.
+SLAVA_REG_WAVE_SIZE = 5
 CBT2_WAVE_COOLDOWN_SEC = 2.0
 CBT2_WAVE_STAGGER_SEC = 0.025
 CBT2_WAVE_MAX_BACKOFF_SEC = 10.0
@@ -3312,6 +3330,39 @@ def batch_launch_concurrency(ip, port, mode, *, batched=False):
     return 1
 
 
+SLAVA_REG_JSON_NAME = "slava_reg.json"
+
+
+def slava_reg_json_path():
+    """Account JSON owned by the Дядя Слава REG function."""
+    return rakbot.DATA / SLAVA_REG_JSON_NAME
+
+
+def write_slava_reg_state(ip, port, wave_size, rows):
+    """Persist the SLAVA REG account list and storyline completion as account JSON.
+
+    `rows` is one dict per account: ip, port, nick, password, completed and,
+    once the account passed the storyline, story_reward / post_quests. The
+    whole file is rewritten atomically so it always mirrors the queue state.
+    """
+    state = {
+        "mode": "slava_reg",
+        "ip": ip,
+        "port": port,
+        "wave_size": wave_size,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "accounts": rows,
+    }
+    path = slava_reg_json_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("SLAVA REG JSON write failed: %s", type(exc).__name__)
+
+
 async def send_story_batch_report(progress, entries, ip, port):
     if getattr(getattr(progress, "chat", None), "type", None) != "private":
         return
@@ -3374,7 +3425,7 @@ def story_account_completed(entry):
 
 
 async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, *, promo_batch=False, unlimited=False,
-                    sequential_finish=False, quest_mode=None):
+                    sequential_finish=False, quest_mode=None, wave_size=1):
     # Story accounts always use the sequential path, including CBT2 auto mode.
     sequential_finish = sequential_finish or tutorial
     launch_options = {"auto_upgrade": False, "skip_prologue": False} if promo_batch else {}
@@ -3387,7 +3438,14 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
     used_story_nicks = {nick.casefold() for nick, _ in accounts} if tutorial or promo_batch else set()
     promo_origins = {}
     previous = progress.text
-    concurrency = 1 if sequential_finish else batch_launch_concurrency(ip, port, mode, batched=promo_batch)
+    if sequential_finish:
+        # Дядя Слава Рек: accounts go in parties of `wave_size` that enter the
+        # server simultaneously. The next party starts only after the whole
+        # party confirmed the storyline.
+        concurrency = wave_size if wave_size > 1 else 1
+    else:
+        concurrency = batch_launch_concurrency(ip, port, mode, batched=promo_batch)
+    slava_reg = tutorial and mode == "existing"
     last_publish_at = 0.0
     publish_backoff_until = 0.0
     publish_busy = False
@@ -3438,6 +3496,29 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                 pass
             finally:
                 publish_busy = False
+
+    def persist_slava_reg_state():
+        """Write the accounts that passed the storyline into the Дядя Слава REG JSON."""
+        if not slava_reg:
+            return
+        rows, seen = [], set()
+        for entry in entries.values():
+            nick = entry.get("nick")
+            if not nick or nick.casefold() in seen:
+                continue
+            seen.add(nick.casefold())
+            details = read_status(entry) or {}
+            row = {"ip": ip, "port": port, "nick": nick,
+                   "password": entry.get("password"),
+                   "completed": story_account_completed(entry)}
+            reward = details.get("story_reward")
+            if reward:
+                row["story_reward"] = reward
+            quests = details.get("post_quests")
+            if isinstance(quests, dict) and quests.get("completed") is True:
+                row["post_quests"] = quests.get("results")
+            rows.append(row)
+        write_slava_reg_state(ip, port, SLAVA_REG_WAVE_SIZE, rows)
 
     async def wait_for_story_completion(entry, number, nick):
         """Wait for explicit quest confirmation before releasing the next nick."""
@@ -3507,6 +3588,9 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
             fatal_stop_header = None
             queue_done_published = False
             wave_index = 0
+            # Entries of the current wave that entered the world; the story
+            # gate waits for every one of them before the next party enters.
+            wave_entered = []
 
             def _scan_dropped_entered_bots() -> int:
                 nonlocal queue_done_published
@@ -3625,6 +3709,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                         if world_evidence(st_info):
                             entry["entered"] = True
                             entry["account_ready"] = True
+                            wave_entered.append((my_num, entry))
                             wave_stats["entered"] += 1
                             if shared.get("follow_target") or shared.get("repeat_target"):
                                 broadcast_manage(shared)
@@ -3632,6 +3717,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                         if state in ("authenticated", "submitted"):
                             entry["entered"] = True
                             entry["account_ready"] = True
+                            wave_entered.append((my_num, entry))
                             if auth_since is None:
                                 auth_since = loop.time()
                             # Wait for full 100% world entry (`in_world=True`) before releasing the wave
@@ -3729,6 +3815,24 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
                             await publish(fatal_stop_header, force=True)
                             return
                         break
+
+                    if sequential_finish and wave_entered:
+                        # Дядя Слава Рек: the whole party of five passes the storyline
+                        # before the next party enters the server. A party member that
+                        # fails or times out stops the queue, the rest of the party too.
+                        for slot_id, entry in list(wave_entered):
+                            if not await wait_for_story_completion(entry, slot_id, entry["nick"]):
+                                for other_id, other in list(wave_entered):
+                                    if other is not entry:
+                                        other["stop_requested"] = True
+                                        try:
+                                            await stop_process(other)
+                                        except Exception as exc:
+                                            logging.getLogger(__name__).warning(
+                                                "Failed to stop story client: %s", type(exc).__name__)
+                                return
+                        persist_slava_reg_state()
+                        wave_entered.clear()
 
                     _scan_dropped_entered_bots()
                     if pending and CBT2_WAVE_COOLDOWN_SEC > 0:
@@ -3984,6 +4088,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, tutorial=False, 
         accounts.clear()
         if tutorial:
             await send_story_batch_report(progress, entries, ip, port)
+        persist_slava_reg_state()
 
 
 async def cancel_launch(shared):
